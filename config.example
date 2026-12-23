@@ -1,0 +1,14 @@
+# Copy to ~/.config/git-outstanding-af/config and edit.
+#
+# One line per folder: MACHINE FOLDER
+# "local" is this machine. Anything else is given to ssh.
+# Folders start with / or ~ and may contain spaces.
+
+local              ~/code
+
+# laptop             ~/code
+# build.example.com  /srv/repos
+
+# Optional: the command that starts bash on a machine (default: bash -s).
+# winbox        /c/code
+# shell winbox  "C:\Program Files\Git\bin\bash.exe" -s

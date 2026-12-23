@@ -1,0 +1,3 @@
+# bash cannot run scripts with Windows line endings.
+*.sh text eol=lf
+git-outstanding-af text eol=lf

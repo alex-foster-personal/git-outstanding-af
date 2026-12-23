@@ -1,0 +1,33 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      # /bin/bash is 3.2 on macOS, whatever else is on PATH.
+      - name: Tests
+        run: /bin/bash tests/run-tests.sh
+      - name: shellcheck
+        if: matrix.os == 'ubuntu-latest'
+        # GitHub's Ubuntu image ships shellcheck, other clean machines may not.
+        run: |
+          if ! command -v shellcheck >/dev/null; then
+            sudo=$([ "$(id -u)" -eq 0 ] || echo sudo)
+            $sudo apt-get update
+            $sudo apt-get install -y --no-install-recommends shellcheck
+          fi
+          shellcheck git-outstanding-af scan.sh tests/run-tests.sh

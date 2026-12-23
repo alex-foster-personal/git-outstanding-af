@@ -1,0 +1,293 @@
+#!/usr/bin/env bash
+#
+# git-outstanding-af -- report git work that exists in only one place, across
+# folders on this machine and, over ssh, on others. Read only.
+set -uo pipefail
+
+PROG=git-outstanding-af
+TAB=$'\t'
+NL=$'\n'
+
+die() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 2; }
+
+usage() {
+  cat <<'EOF'
+usage: git-outstanding-af [--tsv] FOLDER...
+       git-outstanding-af [--tsv] [--config FILE] [--host NAME]...
+
+  FOLDER         search these folders on this machine
+  --config FILE  read machines and folders from FILE
+  --host NAME    only this machine from the config file (repeatable)
+  --tsv          tab-separated output: machine, kind, repo, branch, detail
+  -h, --help     show this help
+
+With no FOLDER, the config file is $GIT_OUTSTANDING_AF_CONFIG, or
+~/.config/git-outstanding-af/config ($XDG_CONFIG_HOME replaces ~/.config).
+
+exit status: 0 everything is committed and pushed
+             1 something is not
+             2 wrong usage, or nothing found but something could not be scanned
+EOF
+}
+
+# Paths and branch names are bytes. In a UTF-8 locale, a name that is not valid
+# UTF-8 makes tr, grep and awk drop or truncate the rows they are given.
+export LC_ALL=C
+
+# An exported CDPATH would send a relative "cd" somewhere else, and print it.
+unset CDPATH
+
+# Find scan.sh next to this script, following symlinks (no readlink -f on macOS).
+self="${BASH_SOURCE[0]}"
+while [ -L "$self" ]; do
+  target=$(readlink "$self")
+  case "$target" in
+    /*) self="$target" ;;
+    *)  self="$(dirname "$self")/$target" ;;
+  esac
+done
+SCANNER="$(cd "$(dirname "$self")" && pwd)/scan.sh"
+
+#----------------------------------------------------------------------
+# config
+#----------------------------------------------------------------------
+
+# Parallel arrays, because bash 3.2 has no associative arrays.
+CFG_MACHINE=()
+CFG_FOLDER=()
+SHELL_MACHINE=()
+SHELL_COMMAND=()
+
+_trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+_read_config() {
+  local file="$1" line first rest n=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    line=$(_trim "$line")
+    case "$line" in ''|'#'*) continue ;; esac
+    first="${line%%[[:space:]]*}"
+    rest=$(_trim "${line#"$first"}")
+    [ -n "$rest" ] || die "$file line $n: expected 'MACHINE FOLDER'"
+    if [ "$first" = shell ]; then
+      first="${rest%%[[:space:]]*}"
+      rest=$(_trim "${rest#"$first"}")
+      [ -n "$rest" ] || die "$file line $n: expected 'shell MACHINE COMMAND'"
+      SHELL_MACHINE+=("$first")
+      SHELL_COMMAND+=("$rest")
+      continue
+    fi
+    case "$first" in -*) die "$file line $n: machine name cannot start with '-'" ;; esac
+    # A literal ~ here; scan.sh expands it on the machine that owns it.
+    # shellcheck disable=SC2088
+    case "$rest" in
+      /*|"~"|"~/"*) ;;
+      *) die "$file line $n: folder must start with / or ~" ;;
+    esac
+    CFG_MACHINE+=("$first")
+    CFG_FOLDER+=("$rest")
+  done < "$file"
+  [ ${#CFG_MACHINE[@]} -gt 0 ] || die "$file lists no folders"
+}
+
+_shell_for() {
+  local i=0
+  while [ $i -lt ${#SHELL_MACHINE[@]} ]; do
+    if [ "${SHELL_MACHINE[$i]}" = "$1" ]; then
+      printf '%s' "${SHELL_COMMAND[$i]}"
+      return
+    fi
+    i=$((i + 1))
+  done
+  printf 'bash -s'
+}
+
+#----------------------------------------------------------------------
+# scanning
+#----------------------------------------------------------------------
+
+_quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+
+# Print the raw scanner output for one machine. Arguments: machine folder...
+_run_scanner() {
+  local machine="$1" folder args=''
+  shift
+  if [ "$machine" = local ]; then
+    "$BASH" "$SCANNER" "$@"
+    return
+  fi
+  # Folders travel on stdin with the script, so the remote login shell never
+  # sees them and cannot mangle spaces or quotes.
+  for folder in "$@"; do args="$args $(_quote "$folder")"; done
+  { printf 'set --%s\n' "$args"; cat "$SCANNER"; } \
+    | ssh -o BatchMode=yes -o ConnectTimeout=10 -- "$machine" "$(_shell_for "$machine")"
+}
+
+# Sets ROWS (findings) and REPOS (working trees seen, empty if unfinished).
+_scan_machine() {
+  local machine="$1" out status reason
+  out=$(_run_scanner "$@")
+  status=$?
+  out=$(printf '%s\n' "$out" | tr -d '\r')
+  ROWS=$(printf '%s\n' "$out" | grep -E "^(DIRTY|NOPUSH|STASH|AHEAD|ERROR)$TAB")
+  REPOS=$(printf '%s\n' "$out" | awk -F'\t' '$1=="DONE" {print $2}')
+  if [ -z "$REPOS" ]; then
+    if [ "$machine" != local ] && [ "$status" -eq 255 ]; then
+      reason="unreachable over ssh, not scanned"
+    else
+      reason="scan did not finish (exit status $status)"
+    fi
+    ROWS="${ROWS:+$ROWS$NL}ERROR$TAB-$TAB-$TAB$reason"
+  fi
+}
+
+#----------------------------------------------------------------------
+# output
+#----------------------------------------------------------------------
+
+_bold() {
+  if [ -t 1 ]; then printf '\033[1m%s\033[0m' "$1"; else printf '%s' "$1"; fi
+}
+
+_count() { printf '%s\n' "$1" | awk -F'\t' -v k="$2" '$1==k {n++} END {print n+0}'; }
+
+# Arguments: rows kind heading sort-options...
+_section() {
+  local rows="$1" kind="$2" heading="$3"
+  shift 3
+  [ "$(_count "$rows" "$kind")" -gt 0 ] || return 0
+  printf '\n  %s\n' "$heading"
+  printf '%s\n' "$rows" | awk -F'\t' -v k="$kind" '$1==k' \
+    | sort -t "$TAB" "$@" \
+    | awk -F'\t' '{printf "    %-50s %-28s %s\n", $2, $3, $4}'
+}
+
+_render() {
+  local machine="$1" rows="$2" repos="$3" stashed
+  printf '\n%s  ' "$(_bold "== $machine")"
+  if [ -z "$rows" ]; then
+    printf 'clean (%s working tree(s))\n' "$repos"
+    return
+  fi
+  printf '%s uncommitted, %s unpushed' "$(_count "$rows" DIRTY)" "$(_count "$rows" NOPUSH)"
+  stashed=$(_count "$rows" STASH)
+  [ "$stashed" -gt 0 ] && printf ', %s with stashes' "$stashed"
+  printf '\n'
+  _section "$rows" DIRTY  "UNCOMMITTED (in no commit, lost if the disk dies)" -k2,2
+  _section "$rows" NOPUSH "UNPUSHED (committed, on no remote)" -k4,4nr
+  _section "$rows" STASH  "STASHED (stashes are never pushed)" -k2,2
+  _section "$rows" ERROR  "COULD NOT CHECK" -k2,2
+}
+
+#----------------------------------------------------------------------
+# main
+#----------------------------------------------------------------------
+
+main() {
+  local tsv=0 config='' only=() folders=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --tsv)      tsv=1 ;;
+      --config)   [ $# -gt 1 ] || die "--config needs a file"; config="$2"; shift ;;
+      --config=*) config="${1#--config=}" ;;
+      --host)     [ $# -gt 1 ] || die "--host needs a name"; only+=("$2"); shift ;;
+      --host=*)   only+=("${1#--host=}") ;;
+      -h|--help)  usage; exit 0 ;;
+      --)         shift; while [ $# -gt 0 ]; do folders+=("$1"); shift; done; break ;;
+      -*)         die "unknown option: $1" ;;
+      *)          folders+=("$1") ;;
+    esac
+    shift
+  done
+
+  [ -r "$SCANNER" ] || die "scanner not found: $SCANNER"
+
+  local folder machine i machines=()
+  if [ ${#folders[@]} -gt 0 ]; then
+    [ -z "$config" ] && [ ${#only[@]} -eq 0 ] \
+      || die "give folders, or --config and --host, not both"
+    for folder in "${folders[@]}"; do
+      [ -d "$folder" ] || die "folder not found: $folder"
+      CFG_MACHINE+=(local)
+      CFG_FOLDER+=("$folder")
+    done
+  else
+    [ -n "$config" ] || config="${GIT_OUTSTANDING_AF_CONFIG:-}"
+    if [ -z "$config" ]; then
+      config="${XDG_CONFIG_HOME:-$HOME/.config}/git-outstanding-af/config"
+      [ -f "$config" ] || die "nothing to scan: pass one or more folders, or create $config (see config.example)"
+    fi
+    [ -f "$config" ] && [ -r "$config" ] || die "cannot read config file: $config"
+    _read_config "$config"
+  fi
+
+  # Machines in the order first listed.
+  local seen="$NL"
+  for machine in "${CFG_MACHINE[@]}"; do
+    case "$seen" in *"$NL$machine$NL"*) continue ;; esac
+    seen="$seen$machine$NL"
+    machines+=("$machine")
+  done
+
+  if [ ${#only[@]} -gt 0 ]; then
+    for machine in "${only[@]}"; do
+      case "$seen" in
+        *"$NL$machine$NL"*) ;;
+        *) die "host not in config: $machine" ;;
+      esac
+    done
+    machines=()
+    seen="$NL"
+    for machine in "${only[@]}"; do
+      case "$seen" in *"$NL$machine$NL"*) continue ;; esac
+      seen="$seen$machine$NL"
+      machines+=("$machine")
+    done
+  fi
+
+  local risk=0 errors=0 ahead=0 mine
+  for machine in "${machines[@]}"; do
+    mine=()
+    i=0
+    while [ $i -lt ${#CFG_MACHINE[@]} ]; do
+      [ "${CFG_MACHINE[$i]}" = "$machine" ] && mine+=("${CFG_FOLDER[$i]}")
+      i=$((i + 1))
+    done
+
+    _scan_machine "$machine" "${mine[@]}"
+    risk=$((risk + $(_count "$ROWS" DIRTY) + $(_count "$ROWS" NOPUSH) + $(_count "$ROWS" STASH)))
+    errors=$((errors + $(_count "$ROWS" ERROR)))
+    ahead=$((ahead + $(_count "$ROWS" AHEAD)))
+
+    if [ "$tsv" -eq 1 ]; then
+      [ -n "$ROWS" ] && printf '%s\n' "$ROWS" | m="$machine" awk '{print ENVIRON["m"] "\t" $0}'
+    else
+      _render "$machine" "$ROWS" "$REPOS"
+    fi
+  done
+
+  if [ "$tsv" -eq 0 ]; then
+    printf '\n'
+    [ "$errors" -gt 0 ] && printf '  %s problem(s): not everything was checked, work may be hiding there.\n' "$errors"
+    if [ "$risk" -gt 0 ]; then
+      printf '  %s at-risk finding(s). Nothing is fixed automatically, committing and pushing is your call.\n' "$risk"
+    elif [ "$errors" -eq 0 ]; then
+      printf '  Everything is committed and pushed.\n'
+    else
+      printf '  Nothing found in what was checked.\n'
+    fi
+    [ "$ahead" -gt 0 ] && \
+      printf '  (%s branch(es) ahead of upstream but already on some remote, not counted)\n' "$ahead"
+  fi
+
+  [ "$risk" -gt 0 ] && return 1
+  [ "$errors" -gt 0 ] && return 2
+  return 0
+}
+
+main "$@"
